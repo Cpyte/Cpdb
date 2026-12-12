@@ -10,11 +10,14 @@ than baked into the compiler sources in the WEW tree.  That keeps plain
 ever get the extra ``cpdbd_val`` store.
 
 The instrumented statements and what they record into the ``cpdbd_val``
-global (an ``i64`` the debugger reads at each stop):
+global (an ``i64`` the debugger reads at each stop): a ``cpdbd_val_seq``
+counter is bumped on every store so a repeated verdict (same nid/value in a
+loop) is still recognisably a new one.
 
-* ``if`` / ``while``  -> the evaluated condition (truth value, or the raw
-  integer for non-boolean conditions), written on every evaluation — so each
-  loop-head stop shows the condition that decided the iteration;
+* ``if`` / ``while``  -> the condition's truth value (0/1), written on every
+  evaluation — so each loop-head stop shows the decision that drove it. The
+  truth value is the one the branch actually used; re-emitting the condition
+  to get a raw integer would duplicate its side effects;
 * ``x = <expr>`` with a local variable target -> the assigned value.
 
 Only the *last* contribution survives (one global), which is exactly what the
@@ -34,6 +37,12 @@ log = logging.getLogger(__name__)
 
 _installed = False
 _LLVM = None
+
+
+def _is_unsigned_cpyte_type(t: str) -> bool:
+    """CPyte type names that must be zero-extended into the i64 trace slot."""
+    t = (t or "").lower()
+    return t.startswith(("uint", "unsigned", "u8", "u16", "u32", "u64"))
 
 
 def install() -> bool:
@@ -80,9 +89,23 @@ def install() -> bool:
             self._dbg_val_global = gv
         return gv
 
-    def _dbg_store_val(self, raw, nid: int):
+    def _dbg_val_seq_gv(self):
+        gv = getattr(self, "_dbg_val_seq_global", None)
+        if gv is None:
+            gv = mod.ir.GlobalVariable(self.module, mod._i64, name="cpdbd_val_seq")
+            gv.initializer = mod.ir.Constant(mod._i64, 0)
+            gv.align = 8
+            self._dbg_val_seq_global = gv
+        return gv
+
+    def _dbg_store_val(self, raw, nid: int, signed: bool = True):
         """Store ``(nid, value)`` into the ``cpdbd_val_nid``/``cpdbd_val``
-        globals (best-effort; skips values not representable as i64)."""
+        globals (best-effort; skips values not representable as i64).
+
+        Narrow signed integers must be sign-extended: zero-extending ``-1``
+        would make the debugger report ``18446744073709551615``. i1 truth
+        values are the exception (bit pattern ``1`` means *true*, not -1).
+        """
         if not getattr(self, "debug_instrument", False):
             return
         try:
@@ -97,8 +120,10 @@ def install() -> bool:
             elif isinstance(ty, mod.ir.IntType):
                 if ty.width > 64:
                     v = self.builder.trunc(v, mod._i64)
-                else:
+                elif ty.width == 1 or not signed:
                     v = self.builder.zext(v, mod._i64)
+                else:
+                    v = self.builder.sext(v, mod._i64)
             elif isinstance(ty, mod.ir.PointerType):
                 v = self.builder.ptrtoint(v, mod._i64)
             else:
@@ -106,6 +131,13 @@ def install() -> bool:
             self.builder.store(v, self._dbg_val_gv())
             self.builder.store(
                 mod.ir.Constant(mod._i32, nid), self._dbg_val_nid_gv()
+            )
+            seq = self._dbg_val_seq_gv()
+            self.builder.store(
+                self.builder.add(
+                    self.builder.load(seq), mod.ir.Constant(mod._i64, 1)
+                ),
+                seq,
             )
         except Exception as e:
             log.debug("cpdb value store skipped: %s", e)
@@ -140,7 +172,10 @@ def install() -> bool:
         try:
             if self.builder is None or self.builder.block.is_terminated:
                 return res
-            self._dbg_store_val(self.emit(node), pending[0])
+            # `res` is the exact i1 the branch consumed. Re-emitting `node`
+            # would evaluate the condition a second time (duplicate input(),
+            # calls, side effects) and could record a different verdict.
+            self._dbg_store_val(res, pending[0], signed=False)
         except Exception as e:
             log.debug("cpdb condition capture skipped: %s", e)
         return res
@@ -166,7 +201,10 @@ def install() -> bool:
             ptr = self.locals.get(name)
             if ptr is None:
                 return res
-            self._dbg_store_val(self.builder.load(ptr), nid)
+            declared = (getattr(self, "local_types", {}) or {}).get(name) or ""
+            declared = declared or (getattr(node.value, "inferred_type", None) or "")
+            signed = not _is_unsigned_cpyte_type(declared)
+            self._dbg_store_val(self.builder.load(ptr), nid, signed=signed)
         except Exception as e:
             log.debug("cpdb assign value capture skipped: %s", e)
         return res
@@ -176,6 +214,7 @@ def install() -> bool:
     Emitter.emit_assign = emit_assign
     Emitter._dbg_val_nid_gv = _dbg_val_nid_gv
     Emitter._dbg_val_gv = _dbg_val_gv
+    Emitter._dbg_val_seq_gv = _dbg_val_seq_gv
     Emitter._dbg_store_val = _dbg_store_val
     # Statement dispatch goes through the module-level registry (not the
     # class attribute), so point Assign's slot at our wrapper too.

@@ -38,14 +38,17 @@ Individual module syntax check: `python -m py_compile <file>`.
 ## Expression-value tracing (Thonny-style)
 `cpdb/compiler_hooks.py` monkeypatches `cpyte.bytecoding.LLVM` at
 `import cpdb.compiler` time (gated on ``self.debug_instrument`` = cpdb
-debug builds only; plain cpyte compiles are untouched). It adds two globals —
-`cpdbd_val_nid` (i32) and `cpdbd_val` (i64) — and writes them as each *valued*
-statement executes, i.e. AFTER that statement's own step tracer paused the
-program:
-- `if`/`while` conditions (per evaluation, so loop heads update per
-  iteration); `x = <expr>` (RHS) for Variable targets. `_dbg_pending`
-  (set/cleared by the wrapped `_dbg_emit_tracer`) matches the tracer's node
-  to decide what to store.
+debug builds only; plain cpyte compiles are untouched). It adds three globals —
+`cpdbd_val_nid` (i32), `cpdbd_val` (i64) and `cpdbd_val_seq` (i64, bumped on
+every store) — and writes them as each *valued* statement executes, i.e. AFTER
+that statement's own step tracer paused the program:
+- `if`/`while` conditions — the exact i1 truth value the branch consumed
+  (per evaluation, so loop heads update per iteration); `x = <expr>` (RHS)
+  for Variable targets. `_dbg_pending` (set/cleared by the wrapped
+  `_dbg_emit_tracer`) matches the tracer's node to decide what to store.
+  Never re-emit the condition to capture it: that duplicates `input()`/call
+  side effects and can record a different verdict. `_dbg_store_val` sign-
+  extends narrow signed ints (`sext`), zero-extends i1/unsigned (`zext`).
 - Assignments are emitted through cpyte's module-level `_EMIT_REGISTRY`, not
   the class attribute — patching `LLVM.emit_assign` alone is ineffective
   (`_emit_recursive` dispatches via the registry). Must set
@@ -56,30 +59,39 @@ program:
   It is the decision (condition truth, or the `x := v` just stored) that led
   to the current stop. Session attaches it to the stop event only when the
   tag's step kind ∈ {If, While, For, Assign}; 0/absent tags are dropped.
-  Accessors: `session.step_expr()` → `(nid, value)` | None; `ev.expr_nid` /
-  `ev.expr_value`; CLI `--echo-stops` prints `← nid kind: value = v`; GUI
-  status line appends `expr→v`.
+  The raw i64 word is re-signed using the step's box type (`i64`/`int` etc.)
+  before display, so `-1` never appears as `18446744073709551615`; unsigned
+  types stay unsigned. Accessors: `session.step_expr()` → `(nid, value)` |
+  None; `ev.expr_nid` / `ev.expr_value`; CLI `--echo-stops` prints
+  `← nid kind: value = v`; GUI status line appends `expr→v`.
 
 ## Insight: reuse history · decisions · call/return ledger
 - Problem: cpyte boxes one slot per unique var name (`_dbg_box_slots`), so
   reusing a name overwrites memory — cpdb alone cannot see the old value.
-  Insight captures history CPDB-side from assignment verdicts, with ZERO extra
-  per-stop backend reads (reuses the already-read `step_expr()` verdicts and the
-  already-per-stop backtrace `_frames`).
+  Insight captures history CPDB-side from assignment verdicts, reusing the
+  already-read `step_expr()` verdicts and the already-per-stop backtrace
+  `_frames` (the trace read now also includes the `cpdbd_val_seq` counter).
 - `compiler.py` `_step_target_name` adds a `name` key to Assign/VarDecl/For step
-  records in the sidecar (`_is_for_dict` used at module level).
+  records in the sidecar (`_is_for_dict` used at module level); named steps also
+  carry `type` so a raw i64 trace word can be re-signed; unsigned types stay
+  unsigned.
 - Assign capture is a POST-STORE read-back: `compiler_hooks.emit_assign` calls
   the original assign, then `builder.load(locals[name])` + `_dbg_store_val`.
   (Re-emitting the RHS gave WRONG values for self-referential `x = x + 5` — it
   re-read x post-store → 15+5=20 — and would duplicate RHS side effects.)
 - Session API: `variable_history(fn)` (list of {nid,value,line,kind} per name,
-  reuse ACCUMULATES), `decision_trail()` (every valued step: kind/name/value/nid),
+  reuse ACCUMULATES), `decision_trail()` (valued steps: kind/name/value/nid),
   `call_ledger()` (seq/kind(fn/enter/return/switch/exit)/fn/other/depth),
-  `function_ledger()` (per-fn enter/exit/params). `_record_call_level` is
-  depth-based (`len(frames)`), so recursion enter/return is tracked too. On
-  process EXIT the session unwinds every known frame (`return f0 → f1 …` +
-  `exit outer program exit`) so a run straight out of a nested function still
-  logs each return.
+  `function_ledger()` (per-fn enter/exit/params). A verdict is attributed to
+  the producing step's `function` (not the frame that happened to read it) and
+  is recorded when `cpdbd_val_seq` changes (older binaries fall back to
+  `(nid, value, prev_nid)`), so repaints/pauses do not duplicate it while a
+  loop re-executing the same statement still accumulates every verdict.
+  `_record_call_level` is depth-based (`len(frames)`), so
+  recursion enter/return is tracked too; a return into a different function is
+  logged against the popped callee. On process EXIT the session unwinds every
+  known frame (`return f0 → f1 …` + `exit outer program exit`) so a run straight
+  out of a nested function still logs each return.
 - CLI `insight` / `ih`; GUI Insight panel (`insight_tv`, sections history ·
   decisions · call/return · per-function, reuse rows marked `#i (reused)`).
 - `step_over` targets the next statement at the SAME nesting height
@@ -89,7 +101,10 @@ program:
   and end-of-function yield None → `step_over` degrades to `step_out`
   ("return if needed") — so step-over of `return n` at a recursive base case
   stops in the caller frame, and step-over of `result = fib(x)` runs the whole
-  recursion through to the next statement, exactly once.
+  recursion through to the next statement, exactly once. `_caller_target()`
+  uses the real native frame at `frames[1]` to arm that caller's successor
+  (and later statements in the same function); `step_out` uses it too instead
+  of resuming with no breakpoints and running to process exit.
 - `session._native_exited()` guards `step_*` after the process exited: they
   return an EXIT DebugEvent immediately instead of hitting the dead backend
   (stepping an exited process previously spent ~38 s per command against a
@@ -112,10 +127,14 @@ program:
     double-process the stop or race the pty reader). Pause hardening: `pause()`
     re-fires `interrupt()` every 0.5 s until the stop lands (SIGSTOP retry is
     idempotent; a single delivery can lose the race), and `_clear_pending_sigstop`
-    sends SIGCONT once after the stop so no SIGSTOP stays pending to re-stop the
-    NEXT continue instantly (otherwise a long silent continue never reaches its
-    exit banner and the run read-loop times out into an UNKNOWN stop). The
-    master-pty write fallback was REMOVED from `interrupt()` — command bytes
+    sends SIGCONT once after the stop (also on timeout) so no SIGSTOP stays
+    pending to re-stop the NEXT continue instantly (otherwise a long silent
+    continue never reaches its exit banner and the run read-loop times out into
+    an UNKNOWN stop). `resume()` publishes `last_stop`/`running=False` and a
+    monotonic `_stop_seq` under `_state_lock`; `pause()` waits for that seq to
+    advance, so it cannot return a stale pre-resume stop (including on a failed
+    resume). The master-pty write fallback was REMOVED from `interrupt()` —
+    command bytes
     typed while a `continue` executes sit in lldb's line buffer until the run
     finishes AND ECHO back into the read loop, so only pipe mode (`proc.stdin`,
     no master) keeps it.
@@ -123,9 +142,11 @@ program:
     removing native traps and clearing `bp.native_ids` (reenable re-arms);
     `remove_breakpoint(bp_id)` deletes. lldb/ptrace `remove_breakpoint` fall
     back to `bp.native_ids` because source bps arm native traps through temp
-    negative-id AST bps, not under `bp.bp_id`.
+    negative-id AST bps, not under `bp.bp_id`. `_arm_and_resume` disarms temp
+    traps in `finally`, so a failed resume cannot leave them armed.
   - `session.restart(binary)` PRESERVES user breakpoints (snapshots bps with
-    id>0, re-arms enabled ones after relaunch). GUI single source-click cycles
+    id>0, re-arms enabled ones after relaunch, and keeps `_bp_seq` above every
+    preserved id). GUI single source-click cycles
     add → disable → enable; deletion is the Breakpoints panel Del button/Delete
     key. In the source pane a disabled bp renders "○" (tag `off`) vs "●"
     (tag `bp`).
@@ -137,8 +158,10 @@ program:
 
 ## Backends
 `cpdb.backends.base.factory()`: darwin→lldb, linux→ptrace, win32→win.
-Windows backend has lifecycle implemented; `set_breakpoint` /
-`remove_breakpoint` / `read_register` / `read_node_nid` are
+All backends implement `continue_run(state=None, *, timeout=60.0, hint=False)`
+so `session.resume(timeout=..., hint=...)` works everywhere (backends that
+cannot use `hint` still accept it). Windows backend has lifecycle implemented;
+`set_breakpoint` / `remove_breakpoint` / `read_register` / `read_node_nid` are
 `NotImplementedError` stubs.
 
 ## Conventions / known constraints
@@ -152,13 +175,17 @@ Windows backend has lifecycle implemented; `set_breakpoint` /
   temp bp after the first stop. (Without it, the process runs to exit
   unstopped and traversal stays nid -1.)
 - `session.restart(binary=None)` builds a fresh backend (`factory()`),
-  clears bps/events, resets traversal state and re-`launch`es the last binary
-  (GUI Rerun button). User breakpoints are intentionally not restored.
+  clears events/temp bps, resets traversal state and re-`launch`es the last
+  binary (GUI Rerun button). User breakpoint IDs and enabled state survive;
+  native trap IDs do not, so enabled ones are re-armed. `session.kill()` also
+  publishes a synthetic EXIT stop so later `step_*` cannot hit a dead backend.
 - Function-entry nids are NOT in `model.steps` (only statement steps are);
   `session._entry_step` maps an entry stop to the function's first statement.
   `_arm_and_resume` must arm funcdef-entry candidates (no `nid in steps` guard).
-- CPyte int is i32/4 bytes; `str` is a `char*`; locals live in `[K x i8*]`
-  box slots holding alloca addresses (recorded `type`/`size` in the sidecar).
+- CPyte int is i32/4 bytes, `bool`/`char` are i1/i8 (1 byte), and
+  `float`/`double` lower to LLVM `double` (8 bytes); `str` is a `char*`.
+  Locals live in `[K x i8*]` box slots holding alloca addresses (recorded
+  `type`/`size` in the sidecar).
 - Call stack: `session.call_stack()` drives lldb `thread backtrace` and folds a
   pending tracer nid into the next user frame; dyld/runtime frames dropped.
   `parse_backtrace` (pure fn in `session`/`cli`) turns raw lines into

@@ -195,7 +195,9 @@ class WindowsBackend(DebugBackend):
     def run(self, timeout: float = 60.0) -> BackendStop:
         return self.continue_run(timeout=timeout)
 
-    def continue_run(self, state=None, timeout: float = 60.0) -> BackendStop:
+    def continue_run(
+        self, state=None, *, timeout: float = 60.0, hint: bool = False
+    ) -> BackendStop:
         """Pump WaitForDebugEvent until the process exits (or a breakpoint
         once the trap machinery lands)."""
         while True:

@@ -94,8 +94,13 @@ class DebugBackend(abc.ABC):
         """Terminate the target process."""
 
     @abc.abstractmethod
-    def continue_run(self, state=None):
-        """Resume execution (optionally to a single-stop tracer list)."""
+    def continue_run(self, state=None, *, timeout: float = 60.0, hint: bool = False):
+        """Resume execution (optionally to a single-stop tracer list).
+
+        ``hint`` asks the backend to prefer a quick stop (used by CLI
+        ``continue``); backends that cannot act on it must still accept it so
+        the shared session layer works on every platform.
+        """
 
     @abc.abstractmethod
     def break_execution(self):

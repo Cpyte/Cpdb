@@ -115,9 +115,11 @@ def test_session_captures_expression_values():
     assert s.step_expr() == (2, 4), s.step_expr()
     s.step_over(30)  # y = 0
     assert s.step_expr() == (3, 0), s.step_expr()
+    tagged = s.backend.read_expr_value()
+    assert tagged and len(tagged) == 3 and tagged[2] >= 2, tagged  # seq global
     s.step_over(30)  # `if x > 2:` runs -> then-branch -> lands on print
     e = s.step_expr()
-    assert e is not None and e[1] in (7, 8) and e[1] in (7, 1), e
+    assert e is not None and e[1] == 7, e  # `y = 7` was the last verdict
     assert s.traversal.state.nid == print_nid
     s.backend.terminate()
 
@@ -207,6 +209,70 @@ def _build_program(home, src, name):
 
 
 @pytest.mark.skipif(not _NEEDS_LLDB, reason="lldb not available")
+def test_session_traces_negative_assignment():
+    """Signed values must stay negative when read back from the i64 slot."""
+    import tempfile
+
+    home = tempfile.mkdtemp(prefix="cpdb-e2e-neg-")
+    src = os.path.join(home, "neg.cpy")
+    with open(src, "w") as f:
+        f.write("def main():\n    x = -3\n    y = 1\n")
+    res = _build_program(home, src, "neg_dbg")
+    s = _make_session(home, src, res, None)
+    s.launch(res.binary, 30)
+    x_nid = next(
+        st["nid"]
+        for st in s.sidecar.load()["steps"]
+        if st.get("name") == "x" and st.get("kind") == "Assign"
+    )
+    s.step_over(30)  # main entry -> x = -3
+    s.step_over(30)  # x = -3 -> y = 1 (verdict tagged to the assignment)
+    assert s.step_expr() == (x_nid, -3), s.step_expr()
+    s.backend.terminate()
+
+
+@pytest.mark.skipif(not _NEEDS_LLDB, reason="lldb not available")
+def test_condition_trace_does_not_repeat_side_effects():
+    """Condition capture must reuse the verdict the branch consumed."""
+    import tempfile
+
+    home = tempfile.mkdtemp(prefix="cpdb-e2e-side-")
+    src = os.path.join(home, "side.cpy")
+    with open(src, "w") as f:
+        f.write(
+            "def main():\n"
+            "    x = input()\n"
+            "    if x > 0:\n"
+            "        print(111)\n"
+            "    else:\n"
+            "        print(222)\n"
+        )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.dirname(os.path.dirname(__file__))
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "cpdb.cli",
+            src,
+            "--commands",
+            "c",
+            "--input",
+            "41",
+            "--quit-exit",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=240,
+        env=env,
+        cwd=home,
+    )
+    assert r.returncode == 0, r.stderr
+    out = r.stdout.replace("print(222)", "")  # source listings may show the line
+    assert "111" in out and "222" not in out, r.stdout
+
+
+@pytest.mark.skipif(not _NEEDS_LLDB, reason="lldb not available")
 def test_session_watch_and_frame_locals():
     """Watch expressions evaluate against the current frame; per-frame locals
     report the innermost box with a note when recursion is involved."""
@@ -227,24 +293,28 @@ def test_session_watch_and_frame_locals():
     assert rows[2]["type"] == ""     # a is not in scope
 
     # recursion: step until fib appears on the stack >1 times
+    stk = s.call_stack()
     for _ in range(20):
+        frame_fibs = [i for i, f in enumerate(stk) if f.function == "fib"]
+        if len(frame_fibs) > 1:
+            break
         ev = s.step_into(30)
         if ev.kind == "process.exited":
             break
-    stk = s.call_stack()
+        stk = s.call_stack()
     frame_fibs = [i for i, f in enumerate(stk) if f.function == "fib"]
-    if len(frame_fibs) > 1:
-        parent = frame_fibs[-1]  # shallowest fib frame (>0) vs the live box
-        fr = s.read_frame_locals(parent)
-        assert fr["fn"] == "fib"
-        assert fr["vars"], fr     # cache must resolve real parent locals
-        inn = s.read_frame_locals(0)
-        n_parent = {v.name: v for v in fr["vars"]}.get("n")
-        n_inn = {v.name: v for v in inn["vars"]}.get("n")
-        assert n_parent is not None and n_inn is not None
-        assert n_parent.value.display != n_inn.value.display, (
-            "parent frame must show its OWN n, not the innermost copy"
-        )
+    assert len(frame_fibs) > 1  # otherwise the checks below silently vanish
+    parent = frame_fibs[-1]  # shallowest fib frame (>0) vs the live box
+    fr = s.read_frame_locals(parent)
+    assert fr["fn"] == "fib"
+    assert fr["vars"], fr     # cache must resolve real parent locals
+    inn = s.read_frame_locals(0)
+    n_parent = {v.name: v for v in fr["vars"]}.get("n")
+    n_inn = {v.name: v for v in inn["vars"]}.get("n")
+    assert n_parent is not None and n_inn is not None
+    assert n_parent.value.display != n_inn.value.display, (
+        "parent frame must show its OWN n, not the innermost copy"
+    )
     s.kill()
 
 

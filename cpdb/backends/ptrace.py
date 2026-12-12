@@ -240,12 +240,14 @@ class PtraceBackend(DebugBackend):
     # ------------------------------------------------------------------
     def run(self, timeout: float = 60.0) -> BackendStop:
         """We are already stopped right after exec; just continue."""
-        return self.continue_run(status=None, timeout=timeout)
+        return self.continue_run(timeout=timeout)
 
-    def continue_run(self, status=None, timeout: float = 60.0) -> BackendStop:
+    def continue_run(
+        self, state=None, *, timeout: float = 60.0, hint: bool = False
+    ) -> BackendStop:
         self.state = TargetState.RUNNING
         deadline = time.time() + timeout
-        status = status or self._continue()
+        status = state or self._continue()
         while True:
             if status == -1:
                 self.state = TargetState.STOPPED

@@ -432,7 +432,9 @@ class LLDBBackend(DebugBackend):
         for nid in ids:
             self.send(f"breakpoint delete {nid}", timeout=5)
 
-    def continue_run(self, state=None, timeout: float = 60.0, hint: bool = False) -> BackendStop:
+    def continue_run(
+        self, state=None, *, timeout: float = 60.0, hint: bool = False
+    ) -> BackendStop:
         if self.proc is None or self.proc.poll() is not None:
             raise ConnectionError("lldb is not running")
         self.state = TargetState.RUNNING
@@ -556,31 +558,39 @@ class LLDBBackend(DebugBackend):
         return -1
 
     def read_expr_value(self):
-        """(nid, value) of the last valued expression, or None.
+        """(nid, value[, seq]) of the last valued expression, or None.
 
         `cpdbd_val_nid`/`cpdbd_val` only exist in binaries cpdb built with
         the value-tracing hook active; probing a binary without them yields an
         lldb error and a prompt, which we read with no marker (prompt-bounded,
-        no stall).
+        no stall). `cpdbd_val_seq` is newer: older binaries fall back to the
+        2-tuple form.
         """
         try:
             nid_out = self.send("p/x (long)cpdbd_val_nid", timeout=5)
             val_out = self.send("p/x (long)cpdbd_val", timeout=5)
         except Exception:
             return None
-        nid = None
-        for line in nid_out.splitlines():
-            m = _PX_VALUE_RE.search(line.encode(errors="replace"))
-            if m:
-                nid = int(m.group(1), 16)
-                break
+        try:
+            seq_out = self.send("p/x (long)cpdbd_val_seq", timeout=5)
+        except Exception:
+            seq_out = ""
+
+        def parse(out):
+            for line in (out or "").splitlines():
+                m = _PX_VALUE_RE.search(line.encode(errors="replace"))
+                if m:
+                    return int(m.group(1), 16)
+            return None
+
+        nid = parse(nid_out)
         if nid is None:
             return None
-        for line in val_out.splitlines():
-            m = _PX_VALUE_RE.search(line.encode(errors="replace"))
-            if m:
-                return (nid, int(m.group(1), 16))
-        return None
+        val = parse(val_out)
+        if val is None:
+            return None
+        seq = parse(seq_out)
+        return (nid, val) if seq is None else (nid, val, seq)
 
     # -- stop analysis ----------------------------------------------------
     def classify_stop(self, out: str, read_nid: bool = True) -> BackendStop:

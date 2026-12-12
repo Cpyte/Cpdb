@@ -155,13 +155,21 @@ class BuildResult:
 def _dbg_type_size(ty: str) -> int:
     """Best-effort byte size for a CPyte type of a debug-box slot.
 
-    CPyte `int`/`bool` are i32; strings/dynamics/lists/MDyn stuff are pointers (8).
+    CPyte `int` is i32 and `bool`/`char` are i1/i8; strings/dynamics/lists are
+    pointers (8). `float`/`double` lower to LLVM `double` (8).
     """
-    if ty in ("int", "i32", "bool", "char", "float"):
+    # cpyte lowers `float`/`double` to an 8-byte LLVM double (see
+    # cpyte.bytecoding.llvm_type); reading float locals as 4 bytes showed an
+    # integer bit pattern instead of the number.
+    if ty in ("bool", "char", "i8", "int8"):
+        return 1  # cpyte lowers bool to i1 and char/uint8 to i8
+    if ty in ("i16", "int16", "uint16"):
+        return 2
+    if ty in ("float32", "f32"):
         return 4
-    if ty.endswith("int64") or ty in ("i64", "long", "double"):
-        return 8
-    return 8
+    if ty in ("int", "i32"):
+        return 4
+    return 8  # i64/long/double/pointers/dynamic values
 
 
 def _step_target_name(node) -> str | None:
@@ -178,6 +186,9 @@ def _step_target_name(node) -> str | None:
     kind = type(node).__name__
     if kind not in ("Assign", "VarDecl"):
         return None
+    if kind == "VarDecl":
+        # VarDecl carries its name directly; unlike Assign it has no `target`.
+        return getattr(node, "name", None)
     t = getattr(node, "target", None)
     if isinstance(t, str):
         return t
@@ -212,6 +223,10 @@ def build_sidecar(model, emitter):
         )
         boxes[name] = sorted(entries, key=lambda d: d["slot"])
 
+    types_by_fn = {
+        fn: {entry["name"]: entry["type"] for entry in entries}
+        for fn, entries in boxes.items()
+    }
     steps = []
     for s in model.steps:
         step = {
@@ -226,6 +241,7 @@ def build_sidecar(model, emitter):
         name = _step_target_name(s.node)
         if name:
             step["name"] = name
+            step["type"] = types_by_fn.get(s.function, {}).get(name, "")
         steps.append(step)
 
     sources = {}

@@ -3,18 +3,28 @@
 The instrumentation contract gives each live local an address (the alloca the
 debug-box slot points to) and a best-effort CPyte type name recorded by the
 emitter. This module translates a raw cell into a ``DebugValue``:
-    int/i32/bool/char  4-byte signed
+    int/i32            4-byte signed
+    bool/char/i8       1-byte signed
     i64/int64/long     8-byte signed
+    float/double       IEEE 754 (8 bytes; float32/f32 use 4)
     str/string         8-byte ptr to a NUL-terminated C string
     anything else      best-effort tag/hex (list, dict, bigint, dynamic...)
 """
 
 from __future__ import annotations
 
+import struct
+
 from cpdb.model import DebugValue, ValueStatus
 
 _STRLIKE = ("str", "string", "charptr", "char*", "str*", "u8")
 _DYNAMIC = ("dynamic", "dyn", "var")
+_FLOAT32 = ("float32", "f32")
+_FLOAT64 = ("float", "double", "float64", "f64")
+_UNSIGNED_INT = (
+    "uint8", "uint16", "uint32", "uint64", "unsigned",
+    "u8", "u16", "u32", "u64",
+)
 
 _MAX_STRING = 1024
 
@@ -27,11 +37,12 @@ def decode_value(
     ``cell`` must be the address of the local's storage (as handed out by the
     debug-box). Returns an AVAILABLE/ERROR ``DebugValue``.
     """
-    size = size or _size_for(cpy_type)
+    t = (cpy_type or "").lower()
+    size = size or _size_for(t)
     # int-like CPyte types are at most 64-bit; a caller-supplied larger size
     # would let int.from_bytes build a gigantic arbitrary int and trip
     # Python 3.11+'s 4300-digit int->str guard on display.
-    if _is_int_like((cpy_type or "").lower()):
+    if _is_int_like(t) or _is_float_like(t):
         size = min(size, 8)
     raw = _read(backend, cell, size)
     if raw is None:
@@ -42,10 +53,23 @@ def decode_value(
             address=cell,
         )
 
-    t = (cpy_type or "").lower()
+    if _is_float_like(t):
+        width = 4 if t in _FLOAT32 or size == 4 else 8
+        try:
+            val = struct.unpack("<f" if width == 4 else "<d", raw[:width])[0]
+        except struct.error:
+            return DebugValue(
+                display="<unreadable>",
+                cpy_type=cpy_type,
+                status=ValueStatus.ERROR,
+                address=cell,
+            )
+        return DebugValue(
+            display=str(val), cpy_type=cpy_type or "float", raw=val, address=cell
+        )
 
     if _is_int_like(t):
-        val = int.from_bytes(raw, "little", signed=True)
+        val = int.from_bytes(raw, "little", signed=t not in _UNSIGNED_INT)
         return DebugValue(
             display=str(val), cpy_type=cpy_type or "int", raw=val, address=cell
         )
@@ -156,29 +180,37 @@ def _read_partial(backend, address: int, size: int) -> bytes | None:
 
 def _size_for(cpy_type: str) -> int:
     t = (cpy_type or "").lower()
+    if t in ("bool", "char", "i8", "int8"):
+        return 1
+    if t in ("i16", "int16", "uint16"):
+        return 2
+    if t in ("float32", "f32"):
+        return 4
+    if t in ("i64", "int64", "long") or t.endswith("int64"):
+        return 8
     if _is_int_like(t):
         return 4
-    return 8
+    return 8  # pointers/doubles/dynamic values
+
+
+def _is_float_like(t: str) -> bool:
+    return t in _FLOAT32 or t in _FLOAT64
 
 
 def _is_int_like(t: str) -> bool:
-    if not t or _is_str_like(t) or _is_dynamic(t):
+    if not t or _is_str_like(t) or _is_dynamic(t) or _is_float_like(t):
         return False
     if t in ("bigint", "ptr", "void") or t.endswith("*"):
         return False
     return t in (
         "int",
-        "i32",
-        "int32",
-        "uint32",
+        "i8", "i16", "i32", "int8", "int16", "int32",
+        "uint8", "uint16", "uint32", "uint64", "unsigned",
         "bool",
         "char",
-        "float",
         "i64",
         "int64",
-        "uint64",
         "long",
-        "double",
     ) or t.endswith("int64")
 
 

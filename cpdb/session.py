@@ -12,6 +12,7 @@ import json
 import os
 import re
 import signal
+import threading
 import time
 from dataclasses import dataclass
 
@@ -40,6 +41,13 @@ class CallFrame:
 
 _BT_FRAME_RE = re.compile(r"frame #(\d+):\s+\S+\s+[^\s`]+`([^ `+]+)")
 _BT_TRACER_RE = re.compile(r"cpdbd_t_(\d+)")
+
+# Types whose i64 trace bit pattern is a signed value (the debugger reads the
+# raw 64-bit word as unsigned from lldb's `p/x` output).
+_SIGNED_INT_TYPES = {
+    "int", "i8", "i16", "i32", "int8", "int16", "int32",
+    "i64", "int64", "long", "bool", "char",
+}
 
 
 def parse_backtrace(lines, user_nid):
@@ -134,8 +142,14 @@ class CPDBSession:
         self._bp_seq = 1
         self._temp_seq = 0
         self.running = False
+        # `running` and `last_stop` are read by the GUI's Pause thread; publish
+        # them together, with a sequence number so Pause cannot mistake an old
+        # stop for the one it just interrupted.
+        self._state_lock = threading.RLock()
+        self._stop_seq = 0
         self.last_stop = None
         self.last_expr = None  # {"nid": int, "value": int} of the last valued step
+        self._last_expr_sig = None  # last verdict signature (seq when available)
         self.step_reason = ""
         self._steps = sidecar.steps_by_nid()
         self._inbuf: list[str] = []  # program stdin lines (GUI/CLI feed)
@@ -222,11 +236,16 @@ class CPDBSession:
         self.backend = factory()
         self.events.clear()
         self.bps.clear()
-        self._bp_seq = 1
         self._temp_seq = 0
         self.running = False
+        self._stop_seq = 0
         self.last_stop = None
+        self.last_expr = None
+        self._last_expr_sig = None
         self.step_reason = ""
+        # Preserved bps keep their IDs; never hand out one of them again.
+        if saved:
+            self._bp_seq = max(self._bp_seq, max(saved) + 1)
         if self.traversal is not None:
             self.traversal.reset()
         self._inbuf.clear()
@@ -254,10 +273,25 @@ class CPDBSession:
         if self._native_exited():
             return self._exited_event()
         self.running = True
-        stop = self.backend.continue_run(timeout=timeout, hint=hint)
-        self.running = False
-        self.last_stop = self._on_native_stop(stop)
-        return self.last_stop
+        try:
+            stop = self.backend.continue_run(timeout=timeout, hint=hint)
+            # `_on_native_stop` updates traversal/Insight state and temporarily
+            # stores the raw backend stop in `last_stop`; only publish the final
+            # DebugEvent + `running=False` under the lock Pause reads.
+            ev = self._on_native_stop(stop)
+            self._publish_stop(ev)
+            return ev
+        except BaseException:
+            with self._state_lock:
+                self.running = False
+            raise
+
+    def _publish_stop(self, ev: DebugEvent) -> None:
+        """Atomically publish the completed stop to stepping/Pause readers."""
+        with self._state_lock:
+            self.last_stop = ev
+            self.running = False
+            self._stop_seq += 1
 
     def pause(self, timeout: float = 10.0) -> DebugEvent | None:
         """Interrupt a running inferior and wait for it to stop.
@@ -270,25 +304,33 @@ class CPDBSession:
         run has wound down, or None when nothing was running (or the stop
         didn't arrive in time).
         """
-        if not self.running or self.backend is None:
-            return None
+        with self._state_lock:
+            if not self.running or self.backend is None:
+                return None
+            start_seq = self._stop_seq
         deadline = time.monotonic() + timeout
         last_sig = 0.0
-        while time.monotonic() < deadline:
-            if not self.running and self.last_stop is not None:
-                self._clear_pending_sigstop()
-                return self.last_stop
-            # Re-send SIGSTOP every half second while the inferior is still
-            # running: a single delivery can lose the race (or get swallowed),
-            # retrying is idempotent and guarantees the stop lands.
-            if time.monotonic() - last_sig >= 0.5:
-                try:
-                    self.backend.interrupt()
-                except Exception:
-                    pass
-                last_sig = time.monotonic()
-            time.sleep(0.05)
-        return None
+        try:
+            while time.monotonic() < deadline:
+                with self._state_lock:
+                    done = not self.running and self._stop_seq > start_seq
+                    ev = self.last_stop if done else None
+                if ev is not None:
+                    return ev
+                # Re-send SIGSTOP every half second while the inferior is still
+                # running: a single delivery can lose the race (or get
+                # swallowed); retrying is idempotent and guarantees the stop.
+                if time.monotonic() - last_sig >= 0.5:
+                    try:
+                        self.backend.interrupt()
+                    except Exception:
+                        pass
+                    last_sig = time.monotonic()
+                time.sleep(0.05)
+            return None
+        finally:
+            # On timeout too: a pended SIGSTOP would re-stop the next continue.
+            self._clear_pending_sigstop()
 
     def _clear_pending_sigstop(self) -> None:
         """Consume a lingering SIGSTOP so the next continue actually runs.
@@ -326,6 +368,52 @@ class CPDBSession:
         first = steps[0]["nid"]
         return StopTarget(reason="step", candidates=[StopCandidate(name, first)])
 
+    def _caller_target(self) -> StopTarget | None:
+        """Tracers in the caller frame, for step-out / terminator step-over.
+
+        The static traversal cannot see native frames: stepping out of a leaf
+        (or over `return`) previously armed no breakpoints at all and ran the
+        process to exit. The caller's current tracer marks the call site, so
+        arm its structural successor plus any later statements in that frame.
+        """
+        frames = self._frames or []
+        if len(frames) < 2 or self.traversal is None:
+            return None
+        caller = frames[1]
+        cands: list[StopCandidate] = []
+        seen: set[tuple[str, int]] = set()
+
+        def add(nid: int, fn: str | None = None):
+            if not isinstance(nid, int) or nid <= 0 or nid not in self._steps:
+                return
+            step = self._steps[nid]
+            name = fn or step.get("function") or caller.function
+            key = (name, nid)
+            if key not in seen:
+                seen.add(key)
+                cands.append(StopCandidate(name, nid))
+
+        if caller.tracer_nid > 0:
+            nxt = self.traversal.successor(caller.tracer_nid)
+            if nxt is not None:
+                add(getattr(nxt, "nid", -1), getattr(nxt, "function", None))
+            site = self._steps.get(caller.tracer_nid)
+            if site:
+                idx = site.get("index", -1)
+                for step in self._steps.values():
+                    if (
+                        step.get("function") == site.get("function")
+                        and step.get("index", -1) > idx
+                    ):
+                        add(step["nid"], step.get("function"))
+        if not cands:
+            for step in self._steps.values():
+                if step.get("function") == caller.function:
+                    add(step["nid"], step.get("function"))
+        if not cands:
+            return None
+        return StopTarget(reason="step-out", candidates=cands)
+
     def _current_nid(self) -> int:
         n = self.traversal.state.nid
         if n > 0:
@@ -348,6 +436,15 @@ class CPDBSession:
             return self._exited_event()
         nid = self._current_nid()
         target = self._entry_step(nid) or self.traversal.step_over(nid)
+        step = self.sidecar.step(nid) or {}
+        if (
+            step.get("kind") in ("Return", "Break", "Continue", "Raise")
+            or getattr(target, "reason", "") == "step-out"
+            or not target.candidates
+        ):
+            # A terminator (or end of function) has no same-height successor;
+            # resume into the caller instead of running to process exit.
+            target = self._caller_target() or target
         return self._arm_and_resume(target, timeout)
 
     def step_into(self, timeout: float = 60.0) -> DebugEvent:
@@ -361,7 +458,9 @@ class CPDBSession:
         if self._native_exited():
             return self._exited_event()
         nid = self._current_nid()
-        target = self._entry_step(nid) or self.traversal.step_out(nid)
+        target = self._entry_step(nid) or self._caller_target()
+        if target is None:
+            target = self.traversal.step_out(nid)
         return self._arm_and_resume(target, timeout)
 
     def _native_exited(self) -> bool:
@@ -385,12 +484,18 @@ class CPDBSession:
             bp.native_ids = native
             self.bps[bp.bp_id] = bp
             temp_ids.append(bp.bp_id)
-        ev = self.resume(timeout=timeout)
-        for bp_id in temp_ids:
-            bp = self.bps.pop(bp_id, None)
-            if bp is not None:
-                self.backend.remove_breakpoint(bp)
-        return ev
+        try:
+            return self.resume(timeout=timeout)
+        finally:
+            # A failing resume (dead backend, unsupported kwarg, ...) must not
+            # leave traps armed; never mask the original exception here.
+            for bp_id in temp_ids:
+                bp = self.bps.pop(bp_id, None)
+                if bp is not None:
+                    try:
+                        self.backend.remove_breakpoint(bp)
+                    except Exception:
+                        pass
 
     # -- stop translation -------------------------------------------------
     def _on_native_stop(self, stop, is_first: bool = False) -> DebugEvent:
@@ -458,21 +563,57 @@ class CPDBSession:
             rd = getattr(self.backend, "read_expr_value", None)
             if not callable(rd):
                 return
-            tagged = rd()  # (nid, value); None if the binary has no tracing
+            tagged = rd()  # (nid, value[, seq]); None if there is no tracing
             if not tagged:
                 return
-            v_nid, v = tagged
+            if len(tagged) == 3:
+                v_nid, v, seq = tagged
+            else:
+                v_nid, v = tagged[:2]
+                seq = None  # older binary: fall back to (nid, value, prev_nid)
             if v_nid <= 0:
                 return
             st = self.sidecar.step(v_nid)
             if not st or st.get("kind") not in self._VALUED_STEP_KINDS:
                 return
+            v = self._signed_expr_value(v, st)
             ev.expr_nid = v_nid
             ev.expr_value = v
             self.last_expr = {"nid": v_nid, "value": v}
-            self._record_decision(v_nid, v, st)
+            # A new stop can still read the same tag (pauses, signals, repeated
+            # renders).  `seq` distinguishes a genuine re-execution (same nid
+            # and value in a loop) from a stale read; older binaries without
+            # the counter fall back to (nid, value, prev_nid).
+            sig = (seq, v_nid, v) if seq is not None else (v_nid, v, prev_nid)
+            fresh = sig != self._last_expr_sig
+            self._last_expr_sig = sig
+            if fresh:
+                self._record_decision(v_nid, v, st)
         except Exception:
             pass
+
+    def _signed_expr_value(self, value: int, st: dict) -> int:
+        """Reinterpret an i64 trace word as a signed CPyte integer.
+
+        Narrow signed values arrive sign-extended from the compiler hook; an
+        i64 local, however, is stored verbatim and lldb prints its bit pattern
+        as an unsigned hex word.  The sidecar box type tells us which reading
+        is correct (conditions have no name and are always 0/1).
+        """
+        if value < (1 << 63):
+            return value
+        name = st.get("name")
+        if not name:
+            return value
+        t = str(st.get("type") or "").lower()
+        if not t:
+            for box in self.sidecar.boxes(st.get("function") or ""):
+                if box.get("name") == name:
+                    t = str(box.get("type") or "").lower()
+                    break
+        if t in _SIGNED_INT_TYPES:
+            return value - (1 << 64)
+        return value
 
     def _record_decision(self, nid: int, v: int, st: dict) -> None:
         """Append one valued-statement verdict to the Insight decision trail.
@@ -481,7 +622,11 @@ class CPDBSession:
         history, so reuses of a variable accumulate *all* its values instead
         of silently overwriting the previous one.
         """
-        fn = self.traversal.state.function if self.traversal else ""
+        # Attribute the verdict to the step that *produced* it, not to the
+        # frame that happened to be current when the value was read.
+        fn = st.get("function") or (
+            self.traversal.state.function if self.traversal else ""
+        )
         name = st.get("name")
         self._decisions.append(
             {
@@ -541,8 +686,11 @@ class CPDBSession:
             self._bump("enter", fn)
             self._log_call("enter", fn, f"from {pfn}".strip(), depth)
         elif depth < pdepth:
+            # Returning from the callee into a different function: the event
+            # belongs to the frame being popped (`pfn`), not the caller we
+            # just landed in.
             self._bump("exit", pfn)
-            self._log_call("return", fn, f"from {pfn}".strip(), depth)
+            self._log_call("return", pfn, f"to {fn}".strip(), depth)
         else:
             self._log_call("switch", fn, f"from {pfn}".strip(), depth)
 
@@ -689,8 +837,11 @@ class CPDBSession:
             parent_key = key
 
     def recursion_tree(self) -> list[dict]:
-        """Cumulative recursion-tree rows (root-first) for the GUI/CLI."""
-        self._update_call_tree()
+        """Render the recursion tree (root-first) for the GUI/CLI.
+
+        Reading this is side-effect free: visit counts are advanced once per
+        native stop by ``refresh_frames``, not by every GUI repaint.
+        """
         rows = []
         for key in self._tree_order:
             n = self._tree[key]
@@ -1131,4 +1282,13 @@ class CPDBSession:
             self.clear_transient_bps()
 
     def kill(self):
-        self.backend.terminate()
+        try:
+            self.backend.terminate()
+        finally:
+            # Without an explicit EXIT stop, a later step_* would drive the
+            # dead backend and stall for tens of seconds (the same class of
+            # bug the post-exit guard was added for).
+            with self._state_lock:
+                ev = self._exited_event()
+                ev.exit_code = getattr(self.last_stop, "exit_code", 0) or 0
+                self._publish_stop(ev)

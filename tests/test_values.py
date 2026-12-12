@@ -96,3 +96,28 @@ def test_decode_int_sets_raw():
     v = decode_value(FakeBackend(mem_int(0x200, 42)), 0x200, "int")
     assert v.raw == 42
     assert v.display == "42"
+
+
+def test_double_decoded_as_float():
+    """cpyte lowers both `float` and `double` to an 8-byte LLVM double."""
+    import struct
+
+    mem = {0x400 + i: b for i, b in enumerate(struct.pack("<d", -2.5))}
+    v = decode_value(FakeBackend(mem), 0x400, "float", size=8)
+    assert v.raw == -2.5
+    assert v.display == "-2.5"
+
+
+def test_float32_decoded_as_float():
+    import struct
+
+    mem = {0x500 + i: b for i, b in enumerate(struct.pack("<f", 1.25))}
+    v = decode_value(FakeBackend(mem), 0x500, "float32", size=4)
+    assert v.raw == 1.25
+    assert v.display == "1.25"
+
+
+def test_unsigned_int_not_negative():
+    v = decode_value(FakeBackend(mem_int(0x600, 2**32 - 1, 8)), 0x600, "uint64", size=8)
+    assert v.raw == 2**32 - 1
+    assert v.display == str(2**32 - 1)

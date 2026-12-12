@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cpdb"
+dynamic = ["version"]
+description = "CPyte AST-first native debugger"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+    {name = "Hoang Duy Tung"}
+]
+dependencies = []
+
+[project.scripts]
+cpdb = "cpdb.cli:main"
+cpdb-gui = "cpdb.gui:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "cpdb.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["cpdb*"]
